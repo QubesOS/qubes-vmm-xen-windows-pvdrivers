@@ -16,6 +16,17 @@ if (! (Test-Path -Path "env:EnterpriseWDK")) {
   Launch-EWDK
 }
 
+foreach ($patch in (Get-ChildItem -Path "$component_dir\patches\*.patch" -ErrorAction SilentlyContinue | Sort-Object Name)) {
+  & git -C "$component_dir" apply --reverse --check $patch.FullName 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    echo "Applying $($patch.Name)"
+    & git -C "$component_dir" apply --check $patch.FullName
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & git -C "$component_dir" apply $patch.FullName
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  }
+}
+
 foreach ($driver in @("xenbus", "xeniface", "xenvbd", "xenvif", "xennet")) {
   echo "Building $driver"
   cd "$component_dir\$driver"

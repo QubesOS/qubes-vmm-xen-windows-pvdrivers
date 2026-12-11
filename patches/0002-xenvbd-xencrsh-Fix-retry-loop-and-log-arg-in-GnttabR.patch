@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0000
+Subject: [PATCH 2/4] xenvbd/xencrsh: Fix retry loop and log arg in
+ GnttabRevokeForeignAccess
+
+while (Attempt++ < 100) exits with Attempt == 101 when all 100 polls
+fail (and Attempt == 100 when the 100th poll succeeds), inverting the
+busy-grant warning check, and LogWarning("Reference %08x is still busy")
+omitted the Reference argument. Use a for loop and pass Reference.
+---
+diff --git a/xenvbd/src/xencrsh/gnttab.c b/xenvbd/src/xencrsh/gnttab.c
+index 23010aa..809752e 100644
+--- a/xenvbd/src/xencrsh/gnttab.c
++++ b/xenvbd/src/xencrsh/gnttab.c
+@@ -187,8 +187,7 @@ GnttabRevokeForeignAccess(
+     Entry = &GnttabContext.Entry[Reference];
+     Flags = (volatile SHORT *)&Entry->flags;
+ 
+-    Attempt = 0;
+-    while (Attempt++ < 100) {
++    for (Attempt = 0; Attempt < 100; Attempt++) {
+         uint16_t    Old;
+         uint16_t    New;
+ 
+@@ -203,7 +202,7 @@ GnttabRevokeForeignAccess(
+         _mm_pause();
+     }
+     if (Attempt == 100)
+-        LogWarning("Reference %08x is still busy\n");
++        LogWarning("Reference %08x is still busy\n", Reference);
+ 
+     RtlZeroMemory(Entry, sizeof(grant_entry_v1_t));
+ 

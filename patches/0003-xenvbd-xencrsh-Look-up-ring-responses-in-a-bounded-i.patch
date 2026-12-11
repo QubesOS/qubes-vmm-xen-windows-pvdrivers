@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:34:10 +0000
+Subject: [PATCH 3/4] xenvbd/xencrsh: Look up ring responses in a bounded
+ in-flight table
+
+FrontendCompleteResponses() cast the backend-supplied blkif response id
+straight back to a PXENVBD_REQUEST and dereferenced it. Replace raw
+pointer ids on the shared ring with (generation << 32) | slot indices
+into a 32-entry in-flight table, reject rsp_prod values that exceed
+unconsumed requests (req_prod_pvt - rsp_cons), guard
+FrontendCanSubmitRequest() against unsigned overflow, validate the
+operation before allocating a slot, and reset in-flight entries in
+__FreeRing() and PdoAbortAllSrbs().
+---
+diff --git a/xenvbd/src/xencrsh/frontend.c b/xenvbd/src/xencrsh/frontend.c
+index 0cb4dd6..dd621bf 100644
+--- a/xenvbd/src/xencrsh/frontend.c
++++ b/xenvbd/src/xencrsh/frontend.c
+@@ -158,6 +158,65 @@ __Idx(
+ {
+     return Index & (nr_ents - 1);
+ }
++static FORCEINLINE ULONG64
++__FrontendGetRequestId(
++    IN  PXENVBD_FRONTEND        Frontend,
++    IN  PXENVBD_REQUEST         Request
++    )
++{
++    ULONG               Slot;
++
++    for (Slot = 0; Slot < XENVBD_RING_SLOTS; ++Slot) {
++        PXENVBD_INFLIGHT    Inflight = &Frontend->Inflight[Slot];
++
++        if (Inflight->Request != NULL)
++            continue;
++
++        if (++Frontend->Generation == 0)
++            ++Frontend->Generation;
++
++        Inflight->Request = Request;
++        Inflight->Id = ((ULONG64)Frontend->Generation << 32) | Slot;
++        ++Frontend->InflightCount;
++        return Inflight->Id;
++    }
++
++    // FrontendCanSubmitRequest() guarantees a free slot
++    ASSERT(FALSE);
++    return 0;
++}
++static FORCEINLINE PXENVBD_REQUEST
++__FrontendPutRequestId(
++    IN  PXENVBD_FRONTEND        Frontend,
++    IN  ULONG64                 Id
++    )
++{
++    const ULONG         Slot = (ULONG)Id;
++    PXENVBD_INFLIGHT    Inflight;
++    PXENVBD_REQUEST     Request;
++
++    if (Slot >= XENVBD_RING_SLOTS)
++        return NULL;
++
++    Inflight = &Frontend->Inflight[Slot];
++    if (Inflight->Request == NULL || Inflight->Id != Id)
++        return NULL;
++
++    Request = Inflight->Request;
++    Inflight->Request = NULL;
++    Inflight->Id = 0;
++    ASSERT3U(Frontend->InflightCount, >, 0);
++    --Frontend->InflightCount;
++    return Request;
++}
++VOID
++FrontendResetInflight(
++    IN  PXENVBD_FRONTEND        Frontend
++    )
++{
++    RtlZeroMemory(Frontend->Inflight, sizeof(Frontend->Inflight));
++    Frontend->InflightCount = 0;
++}
+ static FORCEINLINE VOID
+ FrontendCompleteResponses(
+     IN  PXENVBD_FRONTEND        Frontend
+@@ -166,25 +225,39 @@ FrontendCompleteResponses(
+     for (;;) {
+         ULONG   rsp_prod;
+         ULONG   rsp_cons;
++        ULONG   req_prod;
+ 
+-        rsp_prod = Frontend->SharedRing->rsp_prod;
++        rsp_prod = *(volatile RING_IDX *)&Frontend->SharedRing->rsp_prod;
+         rsp_cons = Frontend->FrontRing.rsp_cons;
++        req_prod = Frontend->FrontRing.req_prod_pvt;
+ 
+         __MemoryBarrier();
+ 
++        if (rsp_prod - rsp_cons > req_prod - rsp_cons ||
++            rsp_prod - rsp_cons > Frontend->FrontRing.nr_ents) {
++            LogError("Target[%d] : invalid rsp_prod %u (rsp_cons %u, req_prod %u)\n",
++                     Frontend->TargetId, rsp_prod, rsp_cons, req_prod);
++            return;
++        }
++
+         while (rsp_cons != rsp_prod) {
+             blkif_response_t*   Response;
+             PXENVBD_REQUEST     Request;
++            ULONG64             Id;
+             SHORT               Status;
+ 
+             Response = RING_GET_RESPONSE(&Frontend->FrontRing, rsp_cons);
+-            Status = Response->status;
+-            Request = (PXENVBD_REQUEST)(ULONG_PTR)(Response->id);
++            Id = *(volatile ULONG64 *)&Response->id;
++            Status = *(volatile SHORT *)&Response->status;
+ 
+             ++rsp_cons;
+ 
++            Request = __FrontendPutRequestId(Frontend, Id);
+             if (Request) {
+                 PdoCompleteSubmittedRequest(Frontend->Pdo, Request, Status);
++            } else {
++                LogError("Target[%d] : ignoring response with unknown id %llx\n",
++                         Frontend->TargetId, Id);
+             }
+ 
+             // zero request slot now its read
+@@ -227,6 +300,9 @@ FrontendCanSubmitRequest(
+ {
+     // RING_PROD_SLOTS_AVAIL(...)
+     ULONG   Available = Frontend->FrontRing.nr_ents - (Frontend->FrontRing.req_prod_pvt - Frontend->FrontRing.rsp_cons);
++    if (NumRequests > XENVBD_RING_SLOTS ||
++        Frontend->InflightCount > XENVBD_RING_SLOTS - NumRequests)
++        return FALSE;
+     if (Available > NumRequests)
+         return TRUE;
+     return FALSE;
+@@ -239,9 +315,25 @@ FrontendInsertRequestOnRing(
+     )
+ {
+     ULONG               Index;
++    ULONG64             Id;
+     blkif_request_t*    RingReq;
+     //blkif_request_discard_t*    Discard;
+ 
++    switch (Request->Operation) {
++    case BLKIF_OP_READ:
++    case BLKIF_OP_WRITE:
++    case BLKIF_OP_WRITE_BARRIER:
++    case BLKIF_OP_FLUSH_DISKCACHE:
++        break;
++    default:
++        ASSERT(FALSE);
++        return;
++    }
++
++    Id = __FrontendGetRequestId(Frontend, Request);
++    if (Id == 0)
++        return;
++
+     RingReq = RING_GET_REQUEST(&Frontend->FrontRing, Frontend->FrontRing.req_prod_pvt);
+     Frontend->FrontRing.req_prod_pvt++;
+ 
+@@ -259,7 +351,7 @@ FrontendInsertRequestOnRing(
+         RingReq->operation          = Request->Operation;
+         RingReq->nr_segments        = Request->NrSegments;
+         RingReq->handle             = (USHORT)Frontend->DeviceId;
+-        RingReq->id                 = (ULONG64)Request;
++        RingReq->id                 = Id;
+         RingReq->sector_number      = Request->FirstSector;
+         for (Index = 0; Index < Request->NrSegments; ++Index) {
+             RingReq->seg[Index].gref       = Request->Segments[Index].GrantRef;
+@@ -272,7 +364,7 @@ FrontendInsertRequestOnRing(
+         RingReq->operation          = Request->Operation;
+         RingReq->nr_segments        = 0;
+         RingReq->handle             = (USHORT)Frontend->DeviceId;
+-        RingReq->id                 = (ULONG64)Request;
++        RingReq->id                 = Id;
+         RingReq->sector_number      = Request->FirstSector;
+         break;
+     default:
+@@ -576,6 +668,7 @@ __AllocRing(
+     SHARED_RING_INIT(Frontend->SharedRing);
+     FRONT_RING_INIT(&Frontend->FrontRing, Frontend->SharedRing, PAGE_SIZE);
+ #pragma warning (pop)
++    ASSERT3U(Frontend->FrontRing.nr_ents, ==, XENVBD_RING_SLOTS);
+ 
+     // GNTTAB
+     Pfn = __VirtToPfn(Frontend->SharedRing);
+@@ -631,6 +724,10 @@ __FreeRing(
+         Frontend->RingGrantRef = 0;
+     }
+ 
++    // Forget in-flight requests; late responses can no longer match
++    FrontendResetInflight(Frontend);
++    Frontend->Generation = 0;
++
+     // SharedRing
+     RtlZeroMemory(&Frontend->FrontRing, sizeof(Frontend->FrontRing));
+     if (Frontend->SharedRing) {
+diff --git a/xenvbd/src/xencrsh/frontend.h b/xenvbd/src/xencrsh/frontend.h
+index 5b0030a..393dc24 100644
+--- a/xenvbd/src/xencrsh/frontend.h
++++ b/xenvbd/src/xencrsh/frontend.h
+@@ -43,6 +43,14 @@
+ #define BLKIF_SECTOR_SHIFT      9
+ #define BLKIF_SECTOR_SIZE       (1U << BLKIF_SECTOR_SHIFT)
+ 
++// The crash dump ring is always a single page
++#define XENVBD_RING_SLOTS       __CONST_RING_SIZE(blkif, PAGE_SIZE)
++
++typedef struct _XENVBD_INFLIGHT {
++    PXENVBD_REQUEST             Request;
++    ULONG64                     Id;
++} XENVBD_INFLIGHT, *PXENVBD_INFLIGHT;
++
+ typedef enum _XENVBD_STATE {
+     XENVBD_STATE_INVALID,
+     XENVBD_INITIALIZED,
+@@ -89,6 +97,11 @@ typedef struct _XENVBD_FRONTEND {
+     blkif_front_ring_t          FrontRing;
+     ULONG                       RingGrantRef;
+     ULONG                       EvtchnPort;
++
++    // Requests on the ring, indexed by the low 32 bits of blkif id
++    XENVBD_INFLIGHT             Inflight[XENVBD_RING_SLOTS];
++    ULONG                       InflightCount;
++    ULONG                       Generation;
+ } XENVBD_FRONTEND, *PXENVBD_FRONTEND;
+ 
+ // Init/Term
+@@ -140,4 +153,9 @@ FrontendPushRequestAndCheckNotify(
+     IN  PXENVBD_FRONTEND        Frontend
+     );
+ 
++extern VOID
++FrontendResetInflight(
++    IN  PXENVBD_FRONTEND        Frontend
++    );
++
+ #endif // _XENVBD_FRONTEND_H
+diff --git a/xenvbd/src/xencrsh/pdo.c b/xenvbd/src/xencrsh/pdo.c
+index 0335205..76c5f26 100644
+--- a/xenvbd/src/xencrsh/pdo.c
++++ b/xenvbd/src/xencrsh/pdo.c
+@@ -1246,6 +1246,7 @@ PdoAbortAllSrbs(
+     __AbortSrbQueue(&Pdo->FreshSrbs, Pdo, FALSE, "Fresh");
+     __AbortSrbQueue(&Pdo->PreparedSrbs, Pdo, TRUE, "Prepared");
+     __AbortSrbQueue(&Pdo->SubmittedSrbs, Pdo, TRUE, "Submitted");
++    FrontendResetInflight(&Pdo->Frontend);
+ }
+ 
+ VOID

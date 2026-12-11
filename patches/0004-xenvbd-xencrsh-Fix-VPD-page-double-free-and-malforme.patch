@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 03:34:10 +0000
+Subject: [PATCH 4/4] xenvbd/xencrsh: Fix VPD page double free and malformed
+ inquiry inputs
+
+Return from fail3 in __ReadPage() after freeing Buffer so Base64 is not
+freed a second time at fail2. Also reject empty or non-multiple-of-4
+strings in __DecodeBase64() and out-of-range or trailing-garbage page
+names in __PageCode().
+---
+diff --git a/xenvbd/src/xencrsh/pdoinquiry.c b/xenvbd/src/xencrsh/pdoinquiry.c
+index 3a44ee3..831ca64 100644
+--- a/xenvbd/src/xencrsh/pdoinquiry.c
++++ b/xenvbd/src/xencrsh/pdoinquiry.c
+@@ -203,12 +203,20 @@ __PageCode(
+     IN  PCHAR   PageCode
+     )
+ {
+-    ULONG Ret;
+-    if (PageCode[0] == '0' && PageCode[1] == 'x')
+-        Ret = strtoul(PageCode + 2, NULL, 16);
+-    else
+-        Ret = strtoul(PageCode, NULL, 10);
+-    ASSERT3U(Ret, <, 256);
++    PCHAR   End;
++    ULONG   Ret;
++
++    if (PageCode[0] == '0' && PageCode[1] == 'x') {
++        if (PageCode[2] == '\0')
++            return 0;
++        Ret = strtoul(PageCode + 2, &End, 16);
++    } else {
++        if (PageCode[0] == '\0')
++            return 0;
++        Ret = strtoul(PageCode, &End, 10);
++    }
++    if (*End != '\0' || Ret >= 256)
++        return 0;
+     return (UCHAR)Ret;
+ }
+ static FORCEINLINE UCHAR
+@@ -279,6 +287,11 @@ __DecodeBase64(
+     ULONG       i;
+     UCHAR       Pad = 0;
+ 
++    if (Base64Length == 0 || (Base64Length % 4) != 0) {
++        LogError("Invalid BASE64 length\n");
++        return STATUS_UNSUCCESSFUL;
++    }
++
+     NumBlocks = Base64Length / 4;
+ 
+     Buffer = (PUCHAR)AustereAllocate(NumBlocks * 3);
+@@ -364,6 +377,7 @@ fail4:
+ 
+ fail3:
+     AustereFree(Buffer);
++    return Status;
+ 
+ fail2:
+     AustereFree(Base64);

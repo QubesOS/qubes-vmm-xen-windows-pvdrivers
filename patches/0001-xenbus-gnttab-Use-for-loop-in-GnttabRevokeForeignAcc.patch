@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Tu Dinh <ngoc-tu.dinh@vates.tech>
+Date: Tue, 13 Oct 2026 11:58:42 +0200
+Subject: [PATCH 1/4] xenbus/gnttab: Use for loop in GnttabRevokeForeignAccess
+
+A while (Attempt++ < 100) loop leaves the final value at 101 after it
+fails, because the value is checked before it is incremented.
+
+Use a for loop instead, which leaves the final Attempt at 100 so fail1
+returns STATUS_UNSUCCESSFUL instead of zeroing and recycling an active
+grant entry.
+
+(cherry picked from upstream xenbus commit b1ca5cabe0a7)
+---
+diff --git a/xenbus/src/xenbus/gnttab.c b/xenbus/src/xenbus/gnttab.c
+index f6fcef6..797734b 100644
+--- a/xenbus/src/xenbus/gnttab.c
++++ b/xenbus/src/xenbus/gnttab.c
+@@ -571,8 +571,7 @@ GnttabRevokeForeignAccess(
+ 
+     flags = (volatile SHORT *)&Frame->Entry[Index].flags;
+ 
+-    Attempt = 0;
+-    while (Attempt++ < 100) {
++    for (Attempt = 0; Attempt < 100; Attempt++) {
+         uint16_t    Old;
+         uint16_t    New;
+ 
