@@ -3,7 +3,7 @@
 	url = https://xenbits.xen.org/git-http/pvdrivers/win/xennet.git
 [submodule "xenvbd"]
 	path = xenvbd
-	url = https://xenbits.xen.org/git-http/pvdrivers/win/xenvbd.git
+	url = https://github.com/seikhimran1010/xenvbd-sector-size-fix.git
 [submodule "xenvif"]
 	path = xenvif
 	url = https://xenbits.xen.org/git-http/pvdrivers/win/xenvif.git
